@@ -18,6 +18,8 @@ process_results = importlib.import_module("process-results")
 generate_website = importlib.import_module("generate-website")
 
 SLOW_INSTALL_TIME = 60
+# container-script.sh prints this line, then the end of the dry run's output, when the dry run fails
+DRYRUN_FAILED = 'The dry run, with the latest releases, failed:\n'
 TIMEOUT = 600
 
 
@@ -149,6 +151,7 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
         'slow-install': False,
         'latest-version': None,
         'installed-version': None,
+        'dryrun-failed': False,
         'timeout': False,
         'runtime': 0,
         'wheel': package_main_name,
@@ -196,7 +199,8 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     return_code = int(proc.stdout.strip())
     proc = subprocess.run(['docker', 'logs', container_id],
             encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = proc.stdout
+    output, dryrun_failed, dryrun_output = proc.stdout.partition(DRYRUN_FAILED)
+    result['dryrun-failed'] = bool(dryrun_failed)
 
     if time.time() - start > SLOW_INSTALL_TIME:
         result['slow-install'] = True
@@ -217,7 +221,13 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     if binary_version := process_pip_report(f"{work_dir}/pip_binary.json", primary_package):
         result['installed-version'] = binary_version
 
-    result['output'] = output
+    # A failed test's log is its own; a passing one's is the end of its failed dry run, if any
+    if not result['test-passed']:
+        result['output'] = output
+    elif result['dryrun-failed']:
+        result['output'] = dryrun_failed + dryrun_output
+    else:
+        result['output'] = output
 
     outcome = "passed" if result['test-passed'] else "failed"
     print(f"{package_manager}: Package {package_main_name} on {test_name} {outcome}.")
