@@ -19,7 +19,7 @@ build() {
 
 pids=()
 for image in 'jammy' 'noble' 'resolute' 'amazon-linux2023' 'amazon-linux2023-py311' 'amazon-linux2023-py313'; do
-    build ${image} &
+    build ${image} --build-arg USER_UID="$(id -u)" &
     pids+=($!)
 done
 

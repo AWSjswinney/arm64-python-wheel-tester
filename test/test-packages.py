@@ -22,6 +22,9 @@ SLOW_INSTALL_TIME = 60
 # container-script.sh prints this line, then the end of the dry run's output, when the dry run fails
 DRYRUN_FAILED = 'The dry run, with the latest releases, failed:\n'
 TIMEOUT = 600
+# Far more than any test's own memory (0.6 GiB at most); the torch tests'
+# page cache, which reaches 12 GiB without a limit, is reclaimed at the limit.
+MEMORY_LIMIT = '8g'
 
 
 def main():
@@ -168,16 +171,23 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     start = time.time()
     proc = subprocess.run(['docker', 'run',
             '-d', '-v', f'{wd}/{work_dir}:/io',
+            # The package runs as the images' unprivileged user, with no
+            # capabilities, and setuid binaries cannot give it any.
+            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            # Without limits, one test's build or payload can take the cores,
+            # memory or process table from the tests beside it.
+            '--pids-limit', '1024', '--cpus', '2',
+            '--memory', MEMORY_LIMIT, '--memory-swap', MEMORY_LIMIT,
             '-v', f'{wd}/{test_sh_script}:/opt/wheel-tester/{test_sh_script}:ro',
             '--env', f'PACKAGE_LIST={package_list}',
             f'wheel-tester/{container}',
             'bash', f'/opt/wheel-tester/{test_sh_script}'],
-            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     container_id = proc.stdout.strip()
 
     if proc.returncode != 0 or not container_id:
-        print(f"{package_manager}: Package {package_main_name} on {test_name} failed to start container: {container_id}")
-        result['output'] = container_id
+        print(f"{package_manager}: Package {package_main_name} on {test_name} failed to start container: {proc.stderr}")
+        result['output'] = proc.stderr
         return result
 
     # wait until the timeout for the container to complete
@@ -196,13 +206,16 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
             print(f"{package_manager}: Package {package_main_name} on {test_name} TIMED OUT!!")
             break
 
-    proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.ExitCode }}', container_id],
+    proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.ExitCode }} {{ .State.OOMKilled }}', container_id],
             encoding='utf-8', stdout=subprocess.PIPE)
-    return_code = int(proc.stdout.strip())
+    exit_code, oom_killed = proc.stdout.split()
+    return_code = int(exit_code)
     proc = subprocess.run(['docker', 'logs', container_id],
             encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output, dryrun_failed, dryrun_output = proc.stdout.partition(DRYRUN_FAILED)
     result['dryrun-failed'] = bool(dryrun_failed)
+    if oom_killed == 'true':
+        output += f'\nThe test used more than {MEMORY_LIMIT} of memory, and a process in it was killed.\n'
 
     if time.time() - start > SLOW_INSTALL_TIME:
         result['slow-install'] = True
