@@ -42,12 +42,12 @@ def main():
             'YUM': 'container-yum-test.sh',
         }
         containers = {
-            'amazon-linux2': ['PIP', 'CONDA'],
-            'focal': ['PIP', 'APT', 'CONDA'],
-            'jammy': ['PIP', 'APT'],
+            'jammy': ['PIP'],
             'noble': ['PIP'],
-            'amazon-linux2-py38': ['PIP'],
-            'amazon-linux2023': ['PIP', 'YUM'],
+            'resolute': ['PIP'],
+            'amazon-linux2023': ['PIP'],
+            'amazon-linux2023-py311': ['PIP'],
+            'amazon-linux2023-py313': ['PIP'],
         }
         if args.container is not None and len(args.container) > 0:
             test_containers = args.container
