@@ -2,6 +2,7 @@
 
 import os
 import re
+import gzip
 import json
 import lzma
 import math
@@ -111,11 +112,14 @@ def print_table_by_distro_report(test_results_fname_list, ignore_tests=[], compa
         if re.search(r'\.xz$', fname) is not None:
             with lzma.open(fname) as f:
                 test_result_file.content = json.load(f)
+        elif re.search(r'\.gz$', fname) is not None:
+            with gzip.open(fname) as f:
+                test_result_file.content = json.load(f)
         else:
             with open(fname) as f:
                 test_result_file.content = json.load(f)
 
-        mo = re.search(r'[^/]-([0-9\-_]+)\.json(?:\.xz)?$', fname)
+        mo = re.search(r'[^/]-([0-9\-_]+)\.json(?:\.xz|\.gz)?$', fname)
         if mo is not None:
             test_result_file.date = datetime.strptime(mo.group(1), "%Y-%m-%d_%H-%M-%S")
         test_result_file.add_inferred_meta_data()
