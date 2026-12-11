@@ -8,5 +8,8 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y \
     libgl1 \
     libglib2.0-0 \
     tzdata
-RUN python3 -m venv .test
-RUN /bin/bash -c "source .test/bin/activate && python3 -m pip install --upgrade pip"
+
+RUN python3 -m venv /python-venv
+ENV PATH=/python-venv/bin:$PATH
+ENV VIRTUAL_ENV=/python-venv
+RUN pip install --upgrade pip
