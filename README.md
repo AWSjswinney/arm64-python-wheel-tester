@@ -10,7 +10,8 @@ This project could also be repurposed for other interpreted languages that conta
 
 The workflow runs on GitHub-hosted runners. Its first job gets AWS credentials from GitHub's
 OIDC provider, submits an AWS Batch job for the commit and waits for it. Its second job, which
-has no AWS credentials, builds the report and publishes it to gh-pages.
+has no AWS credentials and a read-only token, builds the report. The third job, the only one that
+can push, publishes it to gh-pages.
 
 The Batch job runs on one m9g.4xlarge instance with the ECS-optimized Amazon Linux 2023 AMI,
 or on an m8g.4xlarge or m7g.4xlarge, in that order, when the region has no capacity for it.
