@@ -8,11 +8,15 @@ from aws_cdk import (
     aws_batch as batch,
     aws_ec2 as ec2,
     aws_ecs as ecs,
+    aws_events as events,
+    aws_events_targets as events_targets,
     aws_iam as iam,
     aws_logs as logs,
     aws_s3 as s3,
     aws_scheduler as scheduler,
     aws_scheduler_targets as scheduler_targets,
+    aws_sns as sns,
+    aws_sns_subscriptions as sns_subscriptions,
 )
 from constructs import Construct
 
@@ -20,6 +24,7 @@ from constructs import Construct
 JOB_QUEUE_NAME = 'arm64-wheel-tester'
 JOB_DEFINITION_NAME = 'arm64-wheel-tester'
 GITHUB_OIDC_HOST = 'token.actions.githubusercontent.com'
+GITHUB_ENVIRONMENT = 'batch'
 
 # Runs in the job container before the repository is checked out: fetch the
 # commit given in the job's parameters and hand over to its test/batch-job.sh.
@@ -40,9 +45,11 @@ class Arm64WheelTesterStack(Stack):
         super().__init__(scope, id, **kwargs)
 
         github_owner = CfnParameter(self, 'GitHubOwner',
-            description='Owner of the arm64-python-wheel-tester repository whose master branch may run the tests',
+            description='Owner of the arm64-python-wheel-tester repository whose batch environment may run the tests',
             allowed_pattern='[A-Za-z0-9-]+').value_as_string
         github_repo = f'{github_owner}/arm64-python-wheel-tester'
+        alert_email = CfnParameter(self, 'AlertEmail',
+            description='Email address that gets the region\'s GuardDuty findings').value_as_string
 
         vpc = ec2.Vpc(self, 'Vpc',
             nat_gateways=0,
@@ -58,7 +65,7 @@ class Arm64WheelTesterStack(Stack):
             # few minutes, well within the 30 minutes a day it can burst.
             block_devices=[ec2.BlockDevice(device_name='/dev/xvda',
                 volume=ec2.BlockDeviceVolume.ebs(200, volume_type=ec2.EbsDeviceVolumeType.GP3,
-                    iops=16000, throughput=1000))],
+                    iops=16000, throughput=1000, encrypted=True))],
             # Hop limit 1 keeps the test containers away from the host's credentials.
             require_imdsv2=True,
             http_put_response_hop_limit=1)
@@ -160,12 +167,14 @@ class Arm64WheelTesterStack(Stack):
             provider_arn = self.format_arn(service='iam', region='', resource='oidc-provider',
                 resource_name=GITHUB_OIDC_HOST)
 
+        # The repository's settings must limit this environment to master (see
+        # the README).
         github_role = iam.Role(self, 'GitHubRole',
-            description=f'Assumed by the wheel tester workflow on the master branch of {github_repo}',
+            description=f'Assumed by the wheel tester workflow in the {GITHUB_ENVIRONMENT} environment of {github_repo}',
             assumed_by=iam.WebIdentityPrincipal(provider_arn, conditions={
                 'StringEquals': {
                     f'{GITHUB_OIDC_HOST}:aud': 'sts.amazonaws.com',
-                    f'{GITHUB_OIDC_HOST}:sub': f'repo:{github_repo}:ref:refs/heads/master',
+                    f'{GITHUB_OIDC_HOST}:sub': f'repo:{github_repo}:environment:{GITHUB_ENVIRONMENT}',
                 },
             }),
             max_session_duration=Duration.hours(4))
@@ -189,6 +198,15 @@ class Arm64WheelTesterStack(Stack):
         github_role.add_to_policy(iam.PolicyStatement(
             actions=['s3:GetObject'],
             resources=[results_bucket.arn_for_objects('*')]))
+
+        # The tests run code from PyPI with internet access, so mail what
+        # GuardDuty finds (for example mining, scanning or stolen credentials).
+        alerts = sns.Topic(self, 'GuardDutyFindings')
+        alerts.add_subscription(sns_subscriptions.EmailSubscription(alert_email))
+        events.Rule(self, 'GuardDutyFindingsRule',
+            description='Email GuardDuty findings',
+            event_pattern=events.EventPattern(source=['aws.guardduty'], detail_type=['GuardDuty Finding']),
+            targets=[events_targets.SnsTopic(alerts, authorize_using_role=True)])
 
         CfnOutput(self, 'GitHubRoleArn', value=github_role.role_arn,
             description='Set as the AWS_ROLE_ARN variable of the GitHub repository')

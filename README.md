@@ -20,14 +20,23 @@ Batch starts the instance for the job and terminates it when no job is waiting.
 
 The CDK app in this repository (AWS CDK v2, Python) creates everything the job needs in one
 stack, `arm64-wheel-tester-batch`: the VPC, the compute environment, the job queue and job
-definition, the results bucket, and the IAM role the workflow assumes. Only workflow runs on
-the `master` branch of the repository named in the stack's `GitHubOwner` parameter can assume
-that role. Once a week the stack asks Batch to move the compute environment to the latest ECS
-AMI.
+definition, the results bucket, and the IAM role the workflow assumes. Only jobs in the `batch`
+environment of the repository named in the stack's `GitHubOwner` parameter can assume that
+role. Once a week the stack asks Batch to move the compute environment to the latest ECS AMI.
+The stack also emails the GuardDuty findings in its region to the address in its `AlertEmail`
+parameter.
 
 Prerequisites:
 - Python 3.10+
 - [Node.js](https://nodejs.org/) (required for the AWS CDK CLI)
+
+Before you deploy, in the repository's settings:
+- Under Environments, create an environment named `batch` and limit its deployment branches to
+  `master`. If the environment does not exist, the first run on any branch that names it creates
+  it with no branch rule, and that branch's workflow can then assume the role.
+- Protect the `master` branch: require an approved pull request before merging, and do not allow
+  bypassing the rule, so every change needs a second maintainer. Anyone who can change the
+  workflow on `master` can run commands on the Batch host.
 
 To deploy:
 
@@ -40,7 +49,7 @@ $ npm install -g aws-cdk
 # Bootstrap CDK in your account/region (only needed once per account/region)
 $ cdk bootstrap aws://<account-id>/<region> --profile=<profile>
 
-$ cdk deploy --profile=<profile> --parameters GitHubOwner=<owner>
+$ cdk deploy --profile=<profile> --parameters GitHubOwner=<owner> --parameters AlertEmail=<address>
 ```
 
 The stack deploys to the profile's region, or to the region in the `AWS_REGION` or
@@ -52,8 +61,17 @@ command and the stack uses it.
 The region must offer at least one of m9g.4xlarge, m8g.4xlarge and m7g.4xlarge, and the account
 needs an EC2 On-Demand Standard instances quota of at least 16 vCPUs there.
 
-Then, in the repository's settings, add two Actions variables: `AWS_ROLE_ARN`, whose value is
-the stack's `GitHubRoleArn` output, and `AWS_REGION`, the region you deployed to.
+AWS sends a confirmation email to the `AlertEmail` address; findings arrive only after it is
+confirmed. GuardDuty must be enabled in the region; the stack does not enable it. To check that
+findings arrive, create a sample one:
+
+```
+$ aws guardduty list-detectors
+$ aws guardduty create-sample-findings --detector-id <id> --finding-types Recon:EC2/PortProbeUnprotectedPort
+```
+
+Then, in the repository's settings, add two Actions variables: `AWS_ROLE_ARN`, whose value is the
+stack's `GitHubRoleArn` output, and `AWS_REGION`, the region you deployed to.
 
 The stack's tests need no AWS account:
 
@@ -66,6 +84,6 @@ $ pytest tests
 
  * `cdk ls`          list all stacks in the app
  * `cdk synth`       emits the synthesized CloudFormation template
- * `cdk deploy`      deploy this stack to the profile's region (needs `--parameters GitHubOwner=<owner>` the first time)
+ * `cdk deploy`      deploy this stack to the profile's region (needs the `GitHubOwner` and `AlertEmail` parameters the first time)
  * `cdk diff`        compare deployed stack with current state
  * `cdk docs`        open CDK documentation

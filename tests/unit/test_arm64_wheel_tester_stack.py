@@ -1,10 +1,15 @@
 import json
+import re
 import subprocess
+from pathlib import Path
 
 import aws_cdk as cdk
 from aws_cdk.assertions import Match, Template
 
-from arm64_wheel_tester_stack.arm64_wheel_tester_stack import JOB_BOOTSTRAP, Arm64WheelTesterStack
+from arm64_wheel_tester_stack.arm64_wheel_tester_stack import (
+    GITHUB_ENVIRONMENT, JOB_BOOTSTRAP, Arm64WheelTesterStack)
+
+WORKFLOW = Path(__file__).parents[2] / '.github' / 'workflows' / 'wheel-test.yaml'
 
 
 def synth(context=None):
@@ -34,7 +39,7 @@ def bucket_arn(template):
     return {'Fn::GetAtt': [next(iter(template.find_resources('AWS::S3::Bucket'))), 'Arn']}
 
 
-def test_github_role_trusts_only_master_of_the_repository():
+def test_github_role_trusts_only_the_environment_of_the_repository():
     template = synth()
     provider = template.find_resources('AWS::IAM::OIDCProvider')
     assert [p['Properties'] for p in provider.values()] == [{
@@ -52,12 +57,20 @@ def test_github_role_trusts_only_master_of_the_repository():
                         'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
                         'token.actions.githubusercontent.com:sub': join(
                             'repo:', {'Ref': 'GitHubOwner'},
-                            '/arm64-python-wheel-tester:ref:refs/heads/master'),
+                            '/arm64-python-wheel-tester:environment:batch'),
                     },
                 },
             }],
         },
     })
+    # A job that asks for an OIDC token (id-token: write) must be in the environment, or it
+    # cannot assume the role.
+    jobs = re.split(r'^  ([\w-]+):\n', WORKFLOW.read_text().split('\njobs:\n', 1)[1], flags=re.M)
+    with_token = [(name, body) for name, body in zip(jobs[1::2], jobs[2::2])
+                  if re.search(r'^      id-token: write$', body, re.M)]
+    assert with_token
+    for name, body in with_token:
+        assert re.search(rf'^    environment: {GITHUB_ENVIRONMENT}$', body, re.M), name
 
 
 def test_existing_oidc_provider_is_used_when_asked():
@@ -90,7 +103,7 @@ def test_launch_template_leaves_the_ami_to_batch():
 def test_root_volume_keeps_up_with_the_tests():
     data = only(synth(), 'AWS::EC2::LaunchTemplate')['LaunchTemplateData']
     assert data['BlockDeviceMappings'] == [{'DeviceName': '/dev/xvda', 'Ebs': {
-        'VolumeSize': 200, 'VolumeType': 'gp3', 'Iops': 16000, 'Throughput': 1000}}]
+        'VolumeSize': 200, 'VolumeType': 'gp3', 'Iops': 16000, 'Throughput': 1000, 'Encrypted': True}}]
 
 
 def test_compute_environment_can_move_to_new_amis():
@@ -179,6 +192,23 @@ def test_results_bucket_is_private_and_short_lived():
         'BlockPublicAcls': True, 'BlockPublicPolicy': True,
         'IgnorePublicAcls': True, 'RestrictPublicBuckets': True}
     assert bucket['LifecycleConfiguration']['Rules'] == [{'ExpirationInDays': 14, 'Status': 'Enabled'}]
+
+
+def test_guardduty_findings_are_mailed():
+    template = synth()
+    topic = {'Ref': next(iter(template.find_resources('AWS::SNS::Topic')))}
+    rule = only(template, 'AWS::Events::Rule')
+    assert rule['State'] == 'ENABLED'
+    assert rule['EventPattern'] == {'source': ['aws.guardduty'], 'detail-type': ['GuardDuty Finding']}
+    [target] = rule['Targets']
+    assert target['Arn'] == topic
+    assert only(template, 'AWS::SNS::Subscription') == {
+        'Protocol': 'email', 'Endpoint': {'Ref': 'AlertEmail'}, 'TopicArn': topic}
+    # The rule publishes with its own role. A topic policy for EventBridge would let rules in
+    # other accounts publish too.
+    assert policy_of(template, target['RoleArn']['Fn::GetAtt'][0]) == [
+        {'Action': 'sns:Publish', 'Effect': 'Allow', 'Resource': topic}]
+    template.resource_count_is('AWS::SNS::TopicPolicy', 0)
 
 
 def test_synth_needs_no_lambda_or_lookups():
