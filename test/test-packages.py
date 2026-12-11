@@ -4,6 +4,7 @@ import re
 import os
 import gzip
 import json
+import stat
 import time
 import yaml
 import argparse
@@ -25,6 +26,8 @@ TIMEOUT = 600
 # Far more than any test's own memory (0.6 GiB at most); the torch tests'
 # page cache, which reaches 12 GiB without a limit, is reclaimed at the limit.
 MEMORY_LIMIT = '8g'
+# About 50 times the largest pip report seen (apache-beam's, 0.3 MiB)
+MAX_REPORT_SIZE = 16 * 1024 * 1024
 
 
 def main():
@@ -132,20 +135,37 @@ def do_test_lambda(x):
 def process_pip_report(report, package):
     result = None
     try:
-        f = open(report)
-        install_data = json.load(f)
+        install_data = json.loads(read_pip_report(report))
         # assume the primary package is the first one listed
         for entry in install_data["install"]:
             metadata = entry["metadata"]
             if metadata["name"].lower() == package.lower():
-                result = metadata["version"]
+                # The results file goes to gh-pages, so take no huge version string
+                if isinstance(metadata["version"], str) and len(metadata["version"]) <= 64:
+                    result = metadata["version"]
                 break
-        f.close()
-    except Exception:
+    except FileNotFoundError:
         print(f"No report file {report}")
-        pass
+    except Exception as e:
+        print(f"Cannot use pip report {report}: {e!r}")
 
     return result
+
+
+def read_pip_report(path):
+    """Read a pip report from a test's work directory, where the package can put
+    anything: only a regular file, so that a FIFO cannot block the worker or a
+    symlink to /dev/zero fill the host's memory, and at most MAX_REPORT_SIZE bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('not a regular file')
+        data = os.read(fd, MAX_REPORT_SIZE + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_REPORT_SIZE:
+        raise ValueError(f'larger than {MAX_REPORT_SIZE} bytes')
+    return data
 
 
 def do_test(package_main_name, package_list, container, test_sh_script, test_py_script, test_name, package_manager):
