@@ -169,59 +169,28 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
         f.write(test_py_script)
     wd = os.environ['WORK_PATH']
     start = time.time()
-    proc = subprocess.run(['docker', 'run',
-            '-d', '-v', f'{wd}/{work_dir}:/io',
+    limits = [
             # The package runs as the images' unprivileged user, with no
             # capabilities, and setuid binaries cannot give it any.
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             # Without limits, one test's build or payload can take the cores,
             # memory or process table from the tests beside it.
             '--pids-limit', '1024', '--cpus', '2',
-            '--memory', MEMORY_LIMIT, '--memory-swap', MEMORY_LIMIT,
+            '--memory', MEMORY_LIMIT, '--memory-swap', MEMORY_LIMIT]
+    # The venv is a new volume, which Docker fills from the image, so that the
+    # test's second container can use what this one installs.
+    container_id, return_code, oom_killed, timed_out, log = run_container(limits + [
+            '-v', f'{wd}/{work_dir}:/io', '-v', '/python-venv',
             '-v', f'{wd}/{test_sh_script}:/opt/wheel-tester/{test_sh_script}:ro',
             '--env', f'PACKAGE_LIST={package_list}',
             f'wheel-tester/{container}',
-            'bash', f'/opt/wheel-tester/{test_sh_script}'],
-            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    container_id = proc.stdout.strip()
-
-    if proc.returncode != 0 or not container_id:
-        print(f"{package_manager}: Package {package_main_name} on {test_name} failed to start container: {proc.stderr}")
-        result['output'] = proc.stderr
-        return result
-
-    # wait until the timeout for the container to complete
-    while True:
-        time.sleep(1)
-        runtime = time.time() - start
-        proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.Running }}', container_id],
-                encoding='utf-8', stdout=subprocess.PIPE)
-        if proc.stdout.strip() != "true":
-            result['runtime'] = runtime
-            break
-        elif runtime > TIMEOUT:
-            result['timeout'] = True
-            result['runtime'] = runtime
-            subprocess.run(['docker', 'stop', container_id])
-            print(f"{package_manager}: Package {package_main_name} on {test_name} TIMED OUT!!")
-            break
-
-    proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.ExitCode }} {{ .State.OOMKilled }}', container_id],
-            encoding='utf-8', stdout=subprocess.PIPE)
-    exit_code, oom_killed = proc.stdout.split()
-    return_code = int(exit_code)
-    proc = subprocess.run(['docker', 'logs', container_id],
-            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output, dryrun_failed, dryrun_output = proc.stdout.partition(DRYRUN_FAILED)
+            'bash', f'/opt/wheel-tester/{test_sh_script}'], start + TIMEOUT)
+    container_ids = [container_id]
+    output, dryrun_failed, dryrun_output = log.partition(DRYRUN_FAILED)
     result['dryrun-failed'] = bool(dryrun_failed)
-    if oom_killed == 'true':
-        output += f'\nThe test used more than {MEMORY_LIMIT} of memory, and a process in it was killed.\n'
 
     if time.time() - start > SLOW_INSTALL_TIME:
         result['slow-install'] = True
-
-    if not result['timeout'] and return_code == 0:
-        result['test-passed'] = True
 
     if re.search(r'Building wheel for', output) is not None:
         result['build-required'] = True
@@ -236,6 +205,31 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     if binary_version := process_pip_report(f"{work_dir}/pip_binary.json", primary_package):
         result['installed-version'] = binary_version
 
+    # Installing a wheel runs none of its code; importing it does, so the test
+    # runs in a second container with no network.
+    if container_id and return_code == 0 and not timed_out:
+        container_id, return_code, test_oom_killed, timed_out, log = run_container(limits + [
+                '--volumes-from', container_id, '--network', 'none', '-w', '/io',
+                f'wheel-tester/{container}',
+                'python3', 'test-script.py'], start + TIMEOUT)
+        container_ids.append(container_id)
+        oom_killed = oom_killed or test_oom_killed
+        output += log
+        if return_code not in (0, None):
+            output += '\nThe test ran with no network.\n'
+
+    if return_code is None:
+        print(f"{package_manager}: Package {package_main_name} on {test_name} failed to start container: {log}")
+    result['runtime'] = time.time() - start
+    result['timeout'] = timed_out
+    if timed_out:
+        print(f"{package_manager}: Package {package_main_name} on {test_name} TIMED OUT!!")
+    if oom_killed:
+        output += f'\nThe test used more than {MEMORY_LIMIT} of memory, and a process in it was killed.\n'
+
+    if not result['timeout'] and return_code == 0:
+        result['test-passed'] = True
+
     # Each night's file stays on gh-pages, so keep only the end of a failed test's log
     # (the report shows its last 20 lines), or, for a passing test, the end of its failed dry run
     if not result['test-passed']:
@@ -248,10 +242,43 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     outcome = "passed" if result['test-passed'] else "failed"
     print(f"{package_manager}: Package {package_main_name} on {test_name} {outcome}.")
 
-    subprocess.run(['docker', 'container', 'rm', container_id],
+    # With -v, whichever of the two goes last takes the venv volume with it.
+    subprocess.run(['docker', 'container', 'rm', '-v'] + [c for c in container_ids if c],
             encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     return result
+
+
+def run_container(args, deadline):
+    """Run `docker run -d ARGS` and wait for the container to exit, stopping it
+    at the deadline. Returns its ID (None if it was not created), its exit code
+    (None if it did not start), whether a process in it was killed for memory,
+    whether it was stopped, and its log (docker run's error if it did not start)."""
+    proc = subprocess.run(['docker', 'run', '-d'] + args,
+            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    container_id = proc.stdout.strip()
+    if proc.returncode != 0 or not container_id:
+        # A container that was created but did not start still needs removing.
+        return container_id or None, None, False, False, proc.stderr
+
+    timed_out = False
+    while True:
+        time.sleep(1)
+        proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.Running }}', container_id],
+                encoding='utf-8', stdout=subprocess.PIPE)
+        if proc.stdout.strip() != "true":
+            break
+        elif time.time() > deadline:
+            timed_out = True
+            subprocess.run(['docker', 'stop', container_id])
+            break
+
+    proc = subprocess.run(['docker', 'container', 'inspect', '-f', '{{ .State.ExitCode }} {{ .State.OOMKilled }}', container_id],
+            encoding='utf-8', stdout=subprocess.PIPE)
+    exit_code, oom_killed = proc.stdout.split()
+    proc = subprocess.run(['docker', 'logs', container_id],
+            encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return container_id, int(exit_code), oom_killed == 'true', timed_out, proc.stdout
 
 
 if __name__ == '__main__':
