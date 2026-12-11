@@ -1,0 +1,187 @@
+import json
+import subprocess
+
+import aws_cdk as cdk
+from aws_cdk.assertions import Match, Template
+
+from arm64_wheel_tester_stack.arm64_wheel_tester_stack import JOB_BOOTSTRAP, Arm64WheelTesterStack
+
+
+def synth(context=None):
+    app = cdk.App(context=context)
+    stack = Arm64WheelTesterStack(app, 'test', env=cdk.Environment(region='us-east-1'))
+    return Template.from_stack(stack)
+
+
+def only(template, resource_type):
+    resources = template.find_resources(resource_type)
+    assert len(resources) == 1, resources
+    return next(iter(resources.values()))['Properties']
+
+
+def join(*parts):
+    return {'Fn::Join': ['', list(parts)]}
+
+
+def policy_of(template, role_prefix):
+    policies = [p['Properties'] for p in template.find_resources('AWS::IAM::Policy').values()
+                if p['Properties']['Roles'][0]['Ref'].startswith(role_prefix)]
+    assert len(policies) == 1, policies
+    return policies[0]['PolicyDocument']['Statement']
+
+
+def bucket_arn(template):
+    return {'Fn::GetAtt': [next(iter(template.find_resources('AWS::S3::Bucket'))), 'Arn']}
+
+
+def test_github_role_trusts_only_master_of_the_repository():
+    template = synth()
+    provider = template.find_resources('AWS::IAM::OIDCProvider')
+    assert [p['Properties'] for p in provider.values()] == [{
+        'Url': 'https://token.actions.githubusercontent.com',
+        'ClientIdList': ['sts.amazonaws.com'],
+    }]
+    template.has_resource_properties('AWS::IAM::Role', {
+        'AssumeRolePolicyDocument': {
+            'Statement': [{
+                'Action': 'sts:AssumeRoleWithWebIdentity',
+                'Effect': 'Allow',
+                'Principal': {'Federated': {'Ref': next(iter(provider))}},
+                'Condition': {
+                    'StringEquals': {
+                        'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+                        'token.actions.githubusercontent.com:sub': join(
+                            'repo:', {'Ref': 'GitHubOwner'},
+                            '/arm64-python-wheel-tester:ref:refs/heads/master'),
+                    },
+                },
+            }],
+        },
+    })
+
+
+def test_existing_oidc_provider_is_used_when_asked():
+    template = synth({'create_github_oidc_provider': 'false'})
+    template.resource_count_is('AWS::IAM::OIDCProvider', 0)
+    template.has_resource_properties('AWS::IAM::Role', {
+        'AssumeRolePolicyDocument': {
+            'Statement': [Match.object_like({
+                'Principal': {'Federated': join(
+                    'arn:', {'Ref': 'AWS::Partition'}, ':iam::', {'Ref': 'AWS::AccountId'},
+                    ':oidc-provider/token.actions.githubusercontent.com')},
+            })],
+        },
+    })
+
+
+def test_hosts_accept_no_inbound_traffic():
+    template = synth()
+    template.resource_count_is('AWS::EC2::SecurityGroupIngress', 0)
+    for group in template.find_resources('AWS::EC2::SecurityGroup').values():
+        assert 'SecurityGroupIngress' not in group['Properties']
+
+
+def test_launch_template_leaves_the_ami_to_batch():
+    data = only(synth(), 'AWS::EC2::LaunchTemplate')['LaunchTemplateData']
+    assert 'ImageId' not in data
+    assert data['MetadataOptions'] == {'HttpTokens': 'required', 'HttpPutResponseHopLimit': 1}
+
+
+def test_root_volume_keeps_up_with_the_tests():
+    data = only(synth(), 'AWS::EC2::LaunchTemplate')['LaunchTemplateData']
+    assert data['BlockDeviceMappings'] == [{'DeviceName': '/dev/xvda', 'Ebs': {
+        'VolumeSize': 200, 'VolumeType': 'gp3', 'Iops': 16000, 'Throughput': 1000}}]
+
+
+def test_compute_environment_can_move_to_new_amis():
+    properties = only(synth(), 'AWS::Batch::ComputeEnvironment')
+    # Infrastructure updates need the service-linked role.
+    assert 'ServiceRole' not in properties
+    resources = properties['ComputeResources']
+    assert resources['AllocationStrategy'] == 'BEST_FIT_PROGRESSIVE_ORDERED'
+    assert resources['Ec2Configuration'] == [{'ImageType': 'ECS_AL2023'}]
+    # The order is the preference: newest Graviton first, m7g as the fallback.
+    assert resources['InstanceTypes'] == ['m9g.4xlarge', 'm8g.4xlarge', 'm7g.4xlarge']
+    assert resources['UpdateToLatestImageVersion'] is True
+    assert (resources['MinvCpus'], resources['MaxvCpus']) == (0, 16)
+    assert properties['UpdatePolicy'].get('TerminateJobsOnUpdate', False) is False
+    assert properties['UpdatePolicy']['JobExecutionTimeoutMinutes'] == 120
+
+
+def test_schedule_updates_the_compute_environment_weekly():
+    template = synth()
+    compute_environment = next(iter(template.find_resources('AWS::Batch::ComputeEnvironment')))
+    compute_environment_arn = {'Fn::GetAtt': [compute_environment, 'ComputeEnvironmentArn']}
+    schedule = only(template, 'AWS::Scheduler::Schedule')
+    assert schedule['ScheduleExpression'] == 'cron(0 12 ? * SUN *)'
+    assert schedule['Target']['Arn'] == join(
+        'arn:', {'Ref': 'AWS::Partition'}, ':scheduler:::aws-sdk:batch:updateComputeEnvironment')
+    parts = schedule['Target']['Input']['Fn::Join'][1]
+    assert parts[1] == compute_environment_arn
+    assert json.loads(parts[0] + 'x' + parts[2]) == {
+        'ComputeEnvironment': 'x',
+        'ComputeResources': {'UpdateToLatestImageVersion': True},
+        'UpdatePolicy': {'TerminateJobsOnUpdate': False, 'JobExecutionTimeoutMinutes': 120},
+    }
+    template.has_resource_properties('AWS::IAM::Policy', {
+        'PolicyDocument': {'Statement': [{
+            'Action': 'batch:UpdateComputeEnvironment',
+            'Effect': 'Allow',
+            'Resource': compute_environment_arn,
+        }]},
+        'Roles': [{'Ref': schedule['Target']['RoleArn']['Fn::GetAtt'][0]}],
+    })
+
+
+def test_job_takes_the_commit_as_an_argument():
+    template = synth()
+    job_definition = only(template, 'AWS::Batch::JobDefinition')
+    assert job_definition['JobDefinitionName'] == 'arm64-wheel-tester'
+    assert only(template, 'AWS::Batch::JobQueue')['JobQueueName'] == 'arm64-wheel-tester'
+    container = job_definition['ContainerProperties']
+    command = container['Command']
+    assert command[:2] == ['bash', '-c']
+    assert 'Ref::' not in command[2]
+    assert command[3:] == ['bootstrap', 'Ref::commit']
+    assert {'Type': 'VCPU', 'Value': '16'} in container['ResourceRequirements']
+    environment = {e['Name']: e['Value'] for e in container['Environment']}
+    assert environment['REPO_URL'] == join(
+        'https://github.com/', {'Ref': 'GitHubOwner'}, '/arm64-python-wheel-tester.git')
+    assert set(environment) == {'REPO_URL', 'RESULTS_BUCKET'}
+
+
+def test_bootstrap_rejects_anything_but_a_commit_sha():
+    for commit in ['master', '--upload-pack=x', '0' * 39, '0' * 40 + '\nx']:
+        proc = subprocess.run(['bash', '-c', JOB_BOOTSTRAP, 'bootstrap', commit], capture_output=True)
+        assert proc.returncode == 2, (commit, proc)
+
+
+def test_roles_have_only_the_permissions_they_need():
+    template = synth()
+    bucket = bucket_arn(template)
+    objects = join(bucket, '/*')
+    assert policy_of(template, 'JobRole') == [
+        {'Action': 's3:PutObject', 'Effect': 'Allow', 'Resource': objects}]
+    github = {s['Action']: s['Resource'] for s in policy_of(template, 'GitHubRole')}
+    assert set(github) == {
+        'batch:SubmitJob', 'batch:DescribeJobs', 'logs:GetLogEvents', 's3:ListBucket', 's3:GetObject'}
+    queue = next(iter(template.find_resources('AWS::Batch::JobQueue')))
+    assert github['batch:SubmitJob'][0] == {'Fn::GetAtt': [queue, 'JobQueueArn']}
+    assert len(github['batch:SubmitJob']) == 3
+    assert github['batch:DescribeJobs'] == '*'
+    assert github['s3:ListBucket'] == bucket
+    assert github['s3:GetObject'] == objects
+
+
+def test_results_bucket_is_private_and_short_lived():
+    bucket = only(synth(), 'AWS::S3::Bucket')
+    assert bucket['PublicAccessBlockConfiguration'] == {
+        'BlockPublicAcls': True, 'BlockPublicPolicy': True,
+        'IgnorePublicAcls': True, 'RestrictPublicBuckets': True}
+    assert bucket['LifecycleConfiguration']['Rules'] == [{'ExpirationInDays': 14, 'Status': 'Enabled'}]
+
+
+def test_synth_needs_no_lambda_or_lookups():
+    template = synth()
+    template.resource_count_is('AWS::Lambda::Function', 0)
+    assert not [r for r in template.to_json()['Resources'].values() if r['Type'].startswith('Custom::')]
