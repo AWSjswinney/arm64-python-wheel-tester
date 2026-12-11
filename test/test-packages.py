@@ -14,7 +14,7 @@ import multiprocessing
 from datetime import datetime
 from collections import defaultdict
 
-process_results = importlib.import_module("process-results")
+process_results = importlib.import_module("generate-report")
 generate_website = importlib.import_module("generate-website")
 
 SLOW_INSTALL_TIME = 60
