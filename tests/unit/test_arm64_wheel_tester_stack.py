@@ -121,6 +121,15 @@ def test_compute_environment_can_move_to_new_amis():
     assert properties['UpdatePolicy']['JobExecutionTimeoutMinutes'] == 120
 
 
+def test_hosts_launch_the_latest_template_version():
+    template = synth()
+    launch_template = next(iter(template.find_resources('AWS::EC2::LaunchTemplate')))
+    resources = only(template, 'AWS::Batch::ComputeEnvironment')['ComputeResources']
+    # Without a version Batch uses $Default, which stack updates leave on the first version.
+    assert resources['LaunchTemplate'] == {'LaunchTemplateId': {'Ref': launch_template},
+        'Version': {'Fn::GetAtt': [launch_template, 'LatestVersionNumber']}}
+
+
 def test_schedule_updates_the_compute_environment_weekly():
     template = synth()
     compute_environment = next(iter(template.find_resources('AWS::Batch::ComputeEnvironment')))

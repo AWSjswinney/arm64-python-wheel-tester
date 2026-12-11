@@ -93,6 +93,11 @@ class Arm64WheelTesterStack(Stack):
         # value for it yet.
         compute_environment.node.default_child.add_property_override(
             'ComputeResources.AllocationStrategy', 'BEST_FIT_PROGRESSIVE_ORDERED')
+        # With no version, Batch launches the template's $Default version, which a
+        # stack update does not move. Naming the latest version makes every change
+        # to the template update the compute environment, so new hosts get it.
+        compute_environment.node.default_child.add_property_override(
+            'ComputeResources.LaunchTemplate.Version', launch_template.latest_version_number)
 
         queue = batch.JobQueue(self, 'JobQueue',
             job_queue_name=JOB_QUEUE_NAME,
